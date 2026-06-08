@@ -39,3 +39,6 @@ data/*.xls
 
 # Keep the data folder if needed
 !data/.gitkeep
+
+# Uploaded files
+uploads/
