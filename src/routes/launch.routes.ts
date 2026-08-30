@@ -1,15 +1,71 @@
-import { Router } from "express";
-import path from "path";
+import { NextFunction, Request, Response, Router } from "express";
 import fs from "fs";
+import path from "path";
 import multer from "multer";
 import { getExcelOverview, readLaunchExcel } from "../services/excel.service";
+import { importLaunchFromExcel } from "../services/launch.service";
 import { prisma } from "../lib/prisma";
 
 const router = Router();
 
-const upload = multer({
-  dest: "uploads/",
+const uploadsFolder = "uploads";
+
+fs.mkdirSync(uploadsFolder, {
+  recursive: true,
 });
+
+const upload = multer({
+  dest: uploadsFolder,
+  limits: {
+    fileSize: 5 * 1024 * 1024, // 5 MB
+  },
+  fileFilter: (req, file, callback) => {
+    const allowedExtensions = [".xlsx", ".xls"];
+    const fileExtension = path.extname(file.originalname).toLowerCase();
+
+    if (!allowedExtensions.includes(fileExtension)) {
+      callback(new Error("Only Excel files are allowed."));
+      return;
+    }
+
+    callback(null, true);
+  },
+});
+
+function handleExcelUpload(req: Request, res: Response, next: NextFunction) {
+  upload.single("file")(req, res, (error) => {
+    if (error instanceof multer.MulterError) {
+      res.status(400).json({
+        message: "File upload failed.",
+        error: error.message,
+      });
+
+      return;
+    }
+
+    if (error) {
+      res.status(400).json({
+        message: error.message,
+      });
+
+      return;
+    }
+
+    next();
+  });
+}
+
+function deleteUploadedFile(filePath?: string) {
+  if (!filePath) {
+    return;
+  }
+
+  fs.unlink(filePath, (error) => {
+    if (error) {
+      console.error("Failed to delete uploaded file:", error);
+    }
+  });
+}
 
 router.get("/launches/debug-excel", (req, res) => {
   const filePath = path.join(process.cwd(), "data", "launch.xlsx");
@@ -54,65 +110,15 @@ router.post("/launches/import", async (req, res) => {
       return;
     }
 
-    const existingLaunch = await prisma.launch.findFirst({
-      where: {
-        title: {
-          equals: title,
-          mode: "insensitive",
-        },
-      },
-    });
-
-    if (existingLaunch) {
-      res.status(409).json({
-        message: "A launch with this title already exists.",
-        launchId: existingLaunch.id,
-      });
-
-      return;
-    }
-
     const filePath = path.join(process.cwd(), "data", "launch.xlsx");
 
-    const result = readLaunchExcel(filePath);
-
-    if (result.errors.length > 0) {
-      res.status(400).json({
-        message: "Import failed. Please fix the Excel errors before saving.",
-        errorCount: result.errors.length,
-        errors: result.errors,
-      });
-
-      return;
-    }
-
-    const launch = await prisma.launch.create({
-      data: {
-        title,
-        source: "data/launch.xlsx",
-        products: {
-          create: result.validProducts.map((product) => ({
-            name: product.name,
-            country: product.country,
-            region: product.region,
-            category: product.category,
-            price: product.price,
-            vintage: product.vintage,
-            productNumber: product.productNumber,
-          })),
-        },
-      },
-      include: {
-        products: true,
-      },
+    const result = await importLaunchFromExcel({
+      title,
+      filePath,
+      source: "data/launch.xlsx",
     });
 
-    res.status(201).json({
-      message: "Launch imported successfully.",
-      launchId: launch.id,
-      productCount: launch.products.length,
-      launch,
-    });
+    res.status(result.statusCode).json(result.body);
   } catch (error) {
     console.error(error);
 
@@ -122,102 +128,60 @@ router.post("/launches/import", async (req, res) => {
   }
 });
 
-router.post(
-  "/launches/import-upload",
-  upload.single("file"),
-  async (req, res) => {
-    try {
-      const body = (req.body ?? {}) as {
-        title?: unknown;
-      };
+router.post("/launches/import-upload", handleExcelUpload, async (req, res) => {
+  try {
+    const uploadedFilePath = req.file?.path;
 
-      const title =
-        typeof body.title === "string" && body.title.trim().length > 0
-          ? body.title.trim()
-          : "";
+    const body = (req.body ?? {}) as {
+      title?: unknown;
+    };
 
-      if (title.length === 0) {
-        res.status(400).json({
-          message: "Launch title is required.",
-          example: {
-            title: "Uploaded June 2026 Test Launch",
-          },
-        });
+    const title =
+      typeof body.title === "string" && body.title.trim().length > 0
+        ? body.title.trim()
+        : "";
 
-        return;
-      }
+    if (title.length === 0) {
+      deleteUploadedFile(uploadedFilePath);
 
-      if (!req.file) {
-        res.status(400).json({
-          message:
-            "Excel file is required. Upload a file using the field name 'file'.",
-        });
-
-        return;
-      }
-
-      const existingLaunch = await prisma.launch.findFirst({
-        where: {
-          title: {
-            equals: title,
-            mode: "insensitive",
-          },
+      res.status(400).json({
+        message: "Launch title is required.",
+        example: {
+          title: "Uploaded June 2026 Test Launch",
         },
       });
 
-      if (existingLaunch) {
-        res.status(409).json({
-          message: "A launch with this title already exists.",
-          launchId: existingLaunch.id,
-        });
-
-        return;
-      }
-
-        const uploadedFilePath = req.file.path;
-        const result = readLaunchExcel(uploadedFilePath);
-
-        fs.unlink(uploadedFilePath, (error) => {
-             if (error) {
-         console.error("Failed to delete uploaded file:", error);
-        }
-    });
-      const launch = await prisma.launch.create({
-        data: {
-          title,
-          source: req.file.originalname,
-          products: {
-            create: result.validProducts.map((product) => ({
-              name: product.name,
-              country: product.country,
-              region: product.region,
-              category: product.category,
-              price: product.price,
-              vintage: product.vintage,
-              productNumber: product.productNumber,
-            })),
-          },
-        },
-        include: {
-          products: true,
-        },
-      });
-
-      res.status(201).json({
-        message: "Launch imported successfully from uploaded file.",
-        launchId: launch.id,
-        productCount: launch.products.length,
-        launch,
-      });
-    } catch (error) {
-      console.error(error);
-
-      res.status(500).json({
-        message: "Something went wrong while importing the uploaded launch.",
-      });
+      return;
     }
+
+    if (!req.file) {
+      res.status(400).json({
+        message:
+          "Excel file is required. Upload a file using the field name 'file'.",
+      });
+
+      return;
+    }
+
+    const result = await importLaunchFromExcel({
+      title,
+      filePath: req.file.path,
+      source: req.file.originalname,
+    });
+
+    deleteUploadedFile(uploadedFilePath);
+
+    res.status(result.statusCode).json(result.body);
+  } catch (error) {
+    deleteUploadedFile(req.file?.path);
+
+    console.error(error);
+
+    res.status(500).json({
+      message: "Something went wrong while importing the uploaded launch.",
+    });
   }
-);
+});
 
 router.get("/launches", async (req, res) => {
   try {
